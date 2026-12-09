@@ -8,6 +8,7 @@ Handles file decompression, CRX conversion, and renaming.
 import os
 import platform
 import logging
+import subprocess
 
 
 def decompress_file(compressed_file):
@@ -49,8 +50,11 @@ def decompress_file(compressed_file):
             decompressed_name, _ = os.path.splitext(compressed_file)
 
         elif compressed_file.endswith('.zip') or compressed_file.endswith('.ZIP'):
-            command = 'unzip '
             decompressed_name, _ = os.path.splitext(compressed_file)
+            archive_path = os.path.abspath(compressed_file)
+            output_dir = os.path.dirname(archive_path)
+            subprocess.run(['unzip', archive_path, '-d', output_dir], check=True)
+            return decompressed_name
 
         elif compressed_file.endswith('.rar'):
             command = 'rar x '
