@@ -11,7 +11,7 @@ import logging
 import subprocess
 
 
-def decompress_file(compressed_file):
+def decompress_file(compressed_file, keep_archive=False):
     """
     Decompress various archive formats.
 
@@ -21,6 +21,7 @@ def decompress_file(compressed_file):
 
     Args:
         compressed_file (str): Path to compressed file
+        keep_archive (bool): Preserve .gz or .Z input after decompression
 
     Returns:
         str: Path to decompressed file
@@ -28,6 +29,11 @@ def decompress_file(compressed_file):
     Raises:
         SystemExit: If platform is unsupported or file format is unrecognized
     """
+    if keep_archive and compressed_file.endswith(('.gz', '.Z')):
+        decompressed_name, _ = os.path.splitext(compressed_file)
+        subprocess.run(['gzip', '-dkf', os.path.abspath(compressed_file)], check=True)
+        return decompressed_name
+
     system = platform.system()
 
     if system == "Linux":
@@ -157,7 +163,8 @@ def archive_process(config, ac_name, downloaded_file, epoch, file_type, station_
     # Step 1: Decompress
     if config.has_option(ac_name, 'decompression') and \
        config.get(ac_name, 'decompression') == '1':
-        processed_file = decompress_file(downloaded_file)
+        keep_archive = config.getboolean(ac_name, 'keep_archive', fallback=False)
+        processed_file = decompress_file(downloaded_file, keep_archive=keep_archive)
         logging.debug(f'archive_process: Decompressed {downloaded_file} -> {processed_file}')
 
     # Step 2: Convert CRX to RNX

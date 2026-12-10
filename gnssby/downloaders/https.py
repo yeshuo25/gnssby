@@ -10,6 +10,7 @@ import re
 import os
 import time
 import requests
+from urllib.parse import quote
 
 from gnssby.core.downloader import BaseDownloader
 from gnssby.core.time_utils import replace_time_placeholders
@@ -60,6 +61,9 @@ class HTTPSDownloader(BaseDownloader):
         - SWARM special file listing from .txt files
     """
 
+    # SWARM JSON list API page size (server caps individual responses)
+    SWARM_LIST_PAGE_SIZE = 500
+
     def __init__(self, config_manager, ac_name, mode='standard'):
         """
         Initialize HTTPS downloader.
@@ -72,6 +76,11 @@ class HTTPSDownloader(BaseDownloader):
         super().__init__(config_manager, ac_name)
         self.mode = mode
         self.session = None
+        # Cache of SWARM directory listings keyed by normalized file path.
+        # The base downloader calls list_remote_files() once per epoch even
+        # when the SWARM directory does not depend on the date, so we avoid
+        # hitting the server repeatedly for the same directory.
+        self._swarm_list_cache = {}
 
         # Detect mode from config if not specified
         if mode == 'standard':
@@ -200,47 +209,113 @@ class HTTPSDownloader(BaseDownloader):
             logging.error(f"Failed to list NASA files from {url}: {e}")
             raise
 
+    @staticmethod
+    def _normalize_swarm_path(remote_path):
+        """
+        Convert a config-style remote path into a SWARM ``file=`` parameter.
+
+        The config uses a leading ``#`` on the top-level ``swarm`` segment
+        (e.g. ``/#swarm/Level1b/...``) so the section name and the URL root
+        can be distinguished; the ``#`` is not part of the real path on the
+        server.
+
+        Example:
+            ``/#swarm/Level1b/Latest_baselines/GPSx_RO/Sat_A/`` ->
+            ``swarm/Level1b/Latest_baselines/GPSx_RO/Sat_A``
+        """
+        path = (remote_path or '').strip().strip('/')
+        if path.startswith('#'):
+            path = path[1:]
+        return path
+
     def _list_swarm_files(self, remote_path):
         """
-        List files from SWARM server using .txt file list.
+        List files from the SWARM dissemination server.
 
-        SWARM structure:
-            Remote path: /Level1b/Latest_baselines/MAGx_LR/2019/01/SW_OPER_MAGx_LR_1B_20190101T000000_20190101T235959_0702_20190101000000
-            List file: /Level1b/Latest_baselines/MAGx_LR/2019/01/SW_OPER_MAGx_LR_1B_20190101T000000_20190101T235959_0702_20190101000000.txt
+        Uses the JSON listing endpoint exposed by swarm-diss.eo.esa.int:
+
+            https://swarm-diss.eo.esa.int/?do=list&maxfiles=N&pos=P&file=<path>
+
+        Response shape::
+
+            {
+              "success": true,
+              "results": [
+                {"name": "SW_OPER_GPSA_RO_1B_...ZIP", "is_dir": false, ...},
+                ...
+              ]
+            }
+
+        The result is paginated via ``pos`` (1-indexed offset); we loop until
+        the server returns fewer than ``maxfiles`` entries. Listings are
+        cached per directory so we don't refetch the same directory for
+        every epoch in the time range.
         """
+        file_path = self._normalize_swarm_path(remote_path)
+        if not file_path:
+            logging.error(f"Empty SWARM path derived from {remote_path!r}")
+            return []
+
+        if file_path in self._swarm_list_cache:
+            return self._swarm_list_cache[file_path]
+
+        base_url = self.host.rstrip('/') + '/'
+        page_size = self.SWARM_LIST_PAGE_SIZE
+        pos = 1
+        file_list = []
+
         try:
-            # Parse SWARM path structure
-            http_path_parts = remote_path.strip('/').split('/')
+            while True:
+                params = {
+                    'do': 'list',
+                    'maxfiles': page_size,
+                    'pos': pos,
+                    'file': file_path,
+                }
+                logging.debug(
+                    f"Fetching SWARM listing: {base_url} params={params}"
+                )
 
-            if len(http_path_parts) < 7:
-                logging.error(f"Unexpected SWARM path structure: {remote_path}")
-                return []
+                response = self.session.get(base_url, params=params, timeout=60)
+                if response.status_code != 200:
+                    logging.error(
+                        f"SWARM list request failed (HTTP {response.status_code}) "
+                        f"for {file_path}"
+                    )
+                    break
 
-            # Adjust path (remove leading character from 4th component)
-            if len(http_path_parts[3]) > 0:
-                http_path_parts[3] = http_path_parts[3][1:]
+                try:
+                    data = response.json()
+                except ValueError as e:
+                    logging.error(f"Failed to parse SWARM JSON response: {e}")
+                    break
 
-            # Build list directory and file URL
-            list_dir = '/'.join(http_path_parts[:6])
-            list_filename = http_path_parts[6] + '.txt'
-            list_url = self.host + '/' + list_dir + '/' + list_filename
+                if not data.get('success', False):
+                    logging.error(f"SWARM server reported failure: {data}")
+                    break
 
-            logging.debug(f"Fetching SWARM file list from {list_url}")
+                results = data.get('results') or []
+                for item in results:
+                    if item.get('is_dir'):
+                        continue
+                    name = item.get('name')
+                    if name:
+                        file_list.append(name)
 
-            response = self.session.get(list_url, timeout=30)
-            if response.status_code != 200:
-                logging.error(f"Failed to get SWARM file list. Status: {response.status_code}")
-                return []
+                # Last page reached when the server returned fewer than the
+                # requested page size.
+                if len(results) < page_size:
+                    break
+                pos += page_size
 
-            # Parse file list
-            lines = response.text.splitlines()
-            file_list = [line.strip() for line in lines if line.strip()]
-
-            logging.debug(f"Found {len(file_list)} files from SWARM list")
+            logging.debug(
+                f"Found {len(file_list)} files from SWARM list at {file_path}"
+            )
+            self._swarm_list_cache[file_path] = file_list
             return file_list
 
         except Exception as e:
-            logging.error(f"Failed to list SWARM files: {e}")
+            logging.error(f"Failed to list SWARM files at {file_path}: {e}")
             return []
 
     def download_file(self, remote_file, local_file, remote_path=None):
@@ -261,14 +336,13 @@ class HTTPSDownloader(BaseDownloader):
                 # SWARM: reconstruct proper URL from path
                 url = self._build_swarm_url(remote_path, remote_file)
             elif remote_path:
-                url = self.host + remote_path + '/' + remote_file
+                url = self.host.rstrip('/') + '/' + remote_path.strip('/') + '/' + remote_file
             else:
                 url = self.host + '/' + remote_file
 
             logging.debug(f"Downloading from {url}")
 
-            # Download with retry for SWARM
-            max_attempts = 3 if self.mode == 'swarm' else 1
+            max_attempts = 3 if self.mode == 'swarm' or self.direct_download else 1
             for attempt in range(1, max_attempts + 1):
                 try:
                     response = self.session.get(url, stream=True, timeout=120)
@@ -283,6 +357,10 @@ class HTTPSDownloader(BaseDownloader):
                     return True
 
                 except requests.exceptions.RequestException as e:
+                    if self.direct_download and isinstance(e, requests.exceptions.HTTPError):
+                        status = e.response.status_code
+                        if 400 <= status < 500 and status != 429:
+                            raise
                     if attempt < max_attempts:
                         logging.warning(f"Attempt {attempt} failed, retrying... ({e})")
                         time.sleep(2 ** attempt)  # Exponential backoff
@@ -294,15 +372,16 @@ class HTTPSDownloader(BaseDownloader):
             return False
 
     def _build_swarm_url(self, remote_path, filename):
-        """Build download URL for SWARM files."""
-        http_path_parts = remote_path.strip('/').split('/')
+        """
+        Build a SWARM download URL using the ``?do=download&file=`` endpoint.
 
-        if len(http_path_parts) >= 7:
-            # Adjust path structure
-            if len(http_path_parts[3]) > 0:
-                http_path_parts[3] = http_path_parts[3][1:]
-            list_dir = '/'.join(http_path_parts[:6])
-            return self.host + '/' + list_dir + '/' + filename
-        else:
-            # Fallback to simple concatenation
-            return self.host + remote_path + '/' + filename
+        Example::
+
+            https://swarm-diss.eo.esa.int/?do=download
+                &file=swarm%2FLevel1b%2FLatest_baselines%2FGPSx_RO%2FSat_A
+                      %2FSW_OPER_GPSA_RO_1B_20131127T000004_20131127T235954_0601.ZIP
+        """
+        dir_path = self._normalize_swarm_path(remote_path)
+        full_path = f"{dir_path}/{filename}" if dir_path else filename
+        base_url = self.host.rstrip('/') + '/'
+        return f"{base_url}?do=download&file={quote(full_path, safe='')}"

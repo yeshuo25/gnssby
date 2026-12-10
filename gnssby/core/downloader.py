@@ -46,6 +46,7 @@ class BaseDownloader(ABC):
         self.host = self.config.get(ac_name, 'host')
         self.remote_dir = self.config.get(ac_name, 'remote_dir')
         self.file_pattern = self.config.get(ac_name, 'file_pattern')
+        self.direct_download = self.config.getboolean(ac_name, 'direct_download', fallback=False)
         self.lsub_dir = self.config.get(ac_name, 'lsub_dir')
 
         # Get optional parameters
@@ -234,11 +235,12 @@ class BaseDownloader(ABC):
         logging.debug(f"Local dir: {local_dir}")
 
         # List remote files
-        try:
-            remote_files = self.list_remote_files(remote_path)
-        except Exception as e:
-            logging.error(f"Failed to list remote files in {remote_path}: {e}")
-            return
+        if not self.direct_download:
+            try:
+                remote_files = self.list_remote_files(remote_path)
+            except Exception as e:
+                logging.error(f"Failed to list remote files in {remote_path}: {e}")
+                return
 
         # Iterate through file types for file patterns
         for i_type_file, file_type_pattern in enumerate(self.file_types):
@@ -254,7 +256,10 @@ class BaseDownloader(ABC):
             )
 
             # Match files
-            matched_files = [f for f in remote_files if re.match(pattern, f)]
+            if self.direct_download:
+                matched_files = [pattern]
+            else:
+                matched_files = [f for f in remote_files if re.match(pattern, f)]
 
             logging.debug(f"Pattern: {pattern}, Matched: {len(matched_files)} files")
 
